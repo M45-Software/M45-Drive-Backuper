@@ -11,6 +11,8 @@
 #include <QTemporaryDir>
 #include <QLineEdit>
 #include <QComboBox>
+#include <QDBusConnection>
+#include <QFile>
 #include <QPlainTextEdit>
 #include <QSpinBox>
 #include <QToolButton>
@@ -29,9 +31,61 @@
 #include <QMenu>
 #include <QAction>
 
+class TestNotificationService : public QObject {
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.Notifications")
+public slots:
+    uint Notify(const QString &, uint, const QString &, const QString &, const QString &,
+                const QStringList &actions, const QVariantMap &, int) {
+        return actions.contains("default") ? ++m_lastId : 0;
+    }
+signals:
+    void ActionInvoked(uint id, const QString &action);
+    void NotificationClosed(uint id, uint reason);
+private:
+    uint m_lastId = 0;
+};
+
 class WindowTests : public QObject {
     Q_OBJECT
 private slots:
+    void onlyOwnNotificationsOpenTheirPages() {
+        if (!qEnvironmentVariableIsSet("M45_TEST_NOTIFICATION_BUS")) QSKIP("Requires an isolated D-Bus session");
+        QTemporaryDir config;
+        QVERIFY(config.isValid());
+        qputenv("XDG_CONFIG_HOME", QFile::encodeName(config.path()));
+        QSettings settings("M45 Drive Backuper", "M45 Drive Backuper");
+        settings.setValue("notifications", false);
+        settings.sync();
+        auto bus = QDBusConnection::connectToBus(QDBusConnection::SessionBus, "notification-test-service");
+        TestNotificationService service;
+        QVERIFY(bus.registerService("org.freedesktop.Notifications"));
+        QVERIFY(bus.registerObject("/org/freedesktop/Notifications", &service,
+                                  QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllSignals));
+
+        Window window;
+        window.selectPage(1);
+        QSignalSpy pageChanges(window.m_tabs, &QTabWidget::currentChanged);
+        emit window.reminderRequested("Backup reminder", "A backup is due", 3);
+        emit window.attentionRequested("Backup alert", "The destination is offline", true);
+        QTRY_COMPARE(window.m_notificationPages.size(), 2);
+
+        emit service.ActionInvoked(99, "default");
+        emit service.ActionInvoked(1, "other");
+        emit service.NotificationClosed(2, 2);
+        QTRY_COMPARE(window.m_notificationPages.size(), 1);
+        QVERIFY(!window.isVisible());
+
+        emit service.ActionInvoked(2, "default");
+        emit service.ActionInvoked(1, "default");
+        QTRY_VERIFY(window.isVisible());
+        QCOMPARE(window.m_tabs->currentIndex(), 3);
+        QCOMPARE(pageChanges.size(), 1);
+
+        QVERIFY(bus.unregisterService("org.freedesktop.Notifications"));
+        QTRY_VERIFY(window.m_notificationPages.isEmpty());
+    }
+
     void idlePolicyDefaultsToSixHoursAndDisablesUnsupportedControls() {
         Window window(true);
         QCOMPARE(window.m_idleMax->currentData().toInt(),6);

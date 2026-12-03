@@ -1,5 +1,6 @@
 #pragma once
 #include <QMainWindow>
+#include <QHash>
 #include <QJsonObject>
 #include <QSystemTrayIcon>
 #include <QSettings>
@@ -43,7 +44,11 @@ private:
     QString m_revision, m_folderSource, m_folderRepository;
     QSettings m_settings;
     QString m_lastNotification;
-    int m_notificationPage = 0;
+    QHash<uint, int> m_notificationPages;
+    uint m_notificationServiceGeneration = 0;
+    void showNotification(const QString &title, const QString &message, QSystemTrayIcon::MessageIcon icon, int timeout, int page);
+    Q_SLOT void notificationActionInvoked(uint id, const QString &action);
+    Q_SLOT void notificationClosed(uint id, uint reason);
     QComboBox *m_backupReminder, *m_checkReminder;
     QCheckBox *m_idleBackup, *m_idleCheck;
     QComboBox *m_idleMax;

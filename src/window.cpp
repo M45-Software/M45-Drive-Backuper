@@ -24,6 +24,10 @@
 #include <QFontDatabase>
 #include <QScrollBar>
 #include <QDateTime>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingReply>
+#include <QDBusServiceWatcher>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -53,6 +57,9 @@
 #include <QVBoxLayout>
 
 namespace {
+const QString notificationService = QStringLiteral("org.freedesktop.Notifications");
+const QString notificationPath = QStringLiteral("/org/freedesktop/Notifications");
+
 // Keep native labels, focus, keyboard behavior and accessibility, but draw a
 // visible indicator even when the platform style's dark checkbox has no outline.
 class PaletteCheckBox : public QCheckBox {
@@ -197,15 +204,26 @@ Window::Window(bool demo) : m_demo(demo), m_settings("M45 Drive Backuper", "M45 
         m_trayFrame = (m_trayFrame + 1) % 12;
         m_tray.setIcon(statusIcon(m_trayState,m_trayFrame));
     });
-    connect(this,&Window::attentionRequested,this,[this](const QString &title,const QString &message,bool critical) {
-        m_notificationPage = 0;
-        if (!m_demo) m_tray.showMessage("M45 Drive Backuper — " + title,message,critical ? QSystemTrayIcon::Critical : QSystemTrayIcon::Warning,10000);
-    });
-    connect(this,&Window::reminderRequested,this,[this](const QString &title,const QString &message,int page) {
-        m_notificationPage = page;
-        if (!m_demo) m_tray.showMessage("M45 Drive Backuper — " + title,message,QSystemTrayIcon::Information,15000);
-    });
-    connect(&m_tray,&QSystemTrayIcon::messageClicked,this,[this] {selectPage(m_notificationPage); Show();});
+    if (!m_demo) {
+        auto bus = QDBusConnection::sessionBus();
+        bus.connect(notificationService, notificationPath, notificationService, "ActionInvoked",
+                    this, SLOT(notificationActionInvoked(uint,QString)));
+        bus.connect(notificationService, notificationPath, notificationService, "NotificationClosed",
+                    this, SLOT(notificationClosed(uint,uint)));
+        auto *watcher = new QDBusServiceWatcher(notificationService, bus, QDBusServiceWatcher::WatchForOwnerChange, this);
+        connect(watcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
+                [this](const QString &, const QString &oldOwner, const QString &) {
+                    if (oldOwner.isEmpty()) return;
+                    m_notificationPages.clear();
+                    ++m_notificationServiceGeneration;
+                });
+        connect(this, &Window::attentionRequested, this, [this](const QString &title, const QString &message, bool critical) {
+            showNotification(title, message, critical ? QSystemTrayIcon::Critical : QSystemTrayIcon::Warning, 10000, 0);
+        });
+        connect(this, &Window::reminderRequested, this, [this](const QString &title, const QString &message, int page) {
+            showNotification(title, message, QSystemTrayIcon::Information, 15000, page);
+        });
+    }
     setWindowTitle("M45 Drive Backuper"); resize(1120, 840); setMinimumSize(940, 700); setWindowIcon(statusIcon("ok"));
     setStyleSheet(workspaceStyleSheet());
     qApp->installEventFilter(this);
@@ -1022,6 +1040,43 @@ void Window::setStartup(bool enabled) {
         QMessageBox::warning(this,"Login startup","Could not save the autostart setting.");
     }
 }
+void Window::showNotification(const QString &title, const QString &message, QSystemTrayIcon::MessageIcon icon, int timeout, int page) {
+    const QString summary = "M45 Drive Backuper — " + title;
+    const char *iconName = icon == QSystemTrayIcon::Critical ? "dialog-error"
+                         : icon == QSystemTrayIcon::Warning ? "dialog-warning" : "dialog-information";
+    const QVariantMap hints{{"desktop-entry", "io.github.m45drivebackuper"},
+                            {"urgency", QVariant::fromValue(uchar(icon == QSystemTrayIcon::Critical ? 2 : 1))}};
+    auto request = QDBusMessage::createMethodCall(notificationService, notificationPath, notificationService, "Notify");
+    request << QStringLiteral("M45 Drive Backuper") << 0u << QString::fromLatin1(iconName) << summary << message
+            << QStringList{"default", tr("Open Drive Backuper")} << hints << timeout;
+
+    const auto generation = m_notificationServiceGeneration;
+    auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(request), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this,
+            [this, summary, message, icon, timeout, page, generation](QDBusPendingCallWatcher *finished) {
+                const QDBusPendingReply<uint> reply = *finished;
+                finished->deleteLater();
+                if (generation != m_notificationServiceGeneration) return;
+                if (reply.isError()) {
+                    m_tray.showMessage(summary, message, icon, timeout);
+                    return;
+                }
+                m_notificationPages.insert(reply.value(), page);
+            });
+}
+
+void Window::notificationActionInvoked(uint id, const QString &action) {
+    // Older Qt versions forward foreign notification clicks through messageClicked().
+    const auto page = m_notificationPages.constFind(id);
+    if (action != "default" || page == m_notificationPages.cend()) return;
+    selectPage(page.value());
+    Show();
+}
+
+void Window::notificationClosed(uint id, uint) {
+    m_notificationPages.remove(id);
+}
+
 void Window::selectPage(int page) {m_tabs->setCurrentIndex(page);}
 void Window::Show() {showNormal(); raise(); activateWindow();}
 void Window::closeEvent(QCloseEvent *event) {event->ignore(); if (m_demo || !QSystemTrayIcon::isSystemTrayAvailable()) quitMonitor(); else hide();}
