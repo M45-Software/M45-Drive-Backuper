@@ -842,7 +842,9 @@ void Window::render() {
     const bool enabled = t.value("ActiveState") == "active";
     const bool reportedWarning = outcome == "warning" && (s.value("Result") == "success" ||
         (s.value("Result") == "exit-code" && s.value("ExecMainCode").toString() == "1" && s.value("ExecMainStatus").toString() == "1"));
-    const bool failed = outcome == "error" || (!reportedWarning && (active == "failed" || (!s.value("Result").toString().isEmpty() && s.value("Result") != "success")));
+    const auto result = s.value("Result").toString();
+    const bool failed = result != "exec-condition" && (outcome == "error" ||
+        (!reportedWarning && (active == "failed" || (!result.isEmpty() && result != "success"))));
     const auto verification = m_snapshot.value("verification").toObject();
     const auto checkActive = verification.value("service").toObject().value("ActiveState").toString();
     const bool checking = checkActive == "active" || checkActive == "activating" || checkActive == "deactivating";
@@ -875,7 +877,7 @@ void Window::render() {
     else if (outcome == "skipped") {title = "Backup attempt was skipped"; explanation = "This attempt did not create a backup. Another job may have held the backup lock. Check Activity and the saved backups."; statusPage = 4;}
     else if (m_snapshot.contains("free") && m_snapshot.value("free").toDouble() <= c.value("reserve_gib").toInt(10)*1073741824.0) {title = "Backup drive is low on space"; explanation = "Available space is below the configured free-space threshold. Cleanup must reclaim enough space before a new archive can be written.";}
     else if (!enabled) {title = "Automatic backups are disabled"; explanation = "Back up manually, enable the schedule, or set a reminder in Preferences.";}
-    else if (s.value("ExecMainExitTimestamp").toString().isEmpty()) {title = "Waiting for a backup result"; explanation = "The schedule is active. No previous attempt details are available. Read the archive catalog to inspect stored backups."; state = "idle";}
+    else if (result == "exec-condition" || s.value("ExecMainExitTimestamp").toString().isEmpty()) {title = "Waiting for a backup result"; explanation = "The schedule is active. No previous attempt details are available. Read the archive catalog to inspect stored backups."; state = "idle";}
     else {title = "Last backup attempt completed"; explanation = outcome == "success" ? "Borg completed without warnings. Read the archive catalog to inspect stored backups." : "The service completed successfully. Detailed Borg results are unavailable for this attempt; inspect Activity and the saved backups."; state = "ok";}
     if (!running && (reportedWarning || failed)) {
         const auto issues = borg.value("issues").toArray();
@@ -896,7 +898,13 @@ void Window::render() {
     m_contents->setText(c.value("source").toString("/home/dist") + (c.value("include_system").toBool() ? " + system settings and local software" : "") + (c.value("package_recovery").toBool() ? " + software recovery list" : "") + " · Nested filesystems are skipped");
     m_storage->setText(QString("%1 · %2 · Leave %3 GiB free before starting").arg(c.value("scan_mode").toString() == "full_scan" ? "Full file scan" : "Incremental snapshots",c.value("compression").toString("zstd,3")).arg(c.value("reserve_gib").toInt(10)));
     m_schedule->setText(enabled ? stamp(t.value("NextElapseUSecRealtime").toString()) : "Schedule disabled");
-    m_attempt->setText(stamp(s.value("ExecMainExitTimestamp").toString()) + " · " + (backupPaused ? "Paused" : running ? "Running" : reportedWarning ? "Completed with warnings" : failed ? "Failed" : outcome == "skipped" ? "Skipped" : stamp(s.value("Result").toString())));
+    const auto attemptTime = s.value("ExecMainExitTimestamp").toString();
+    const auto attemptResult = reportedWarning ? "Completed with warnings" : failed ? "Failed" :
+        outcome == "skipped" ? "Skipped" : stamp(result);
+    if (backupPaused || running) m_attempt->setText(backupPaused ? "Paused" : "Running");
+    else if (result == "exec-condition" || (attemptTime.isEmpty() && !failed))
+        m_attempt->setText("No completed attempt recorded");
+    else m_attempt->setText(attemptTime.isEmpty() ? attemptResult : attemptTime + " · " + attemptResult);
     m_space->setText(mounted ? QString("%1 GiB available / %2 GiB total").arg(m_snapshot.value("free").toDouble()/1073741824.0,0,'f',1).arg(m_snapshot.value("total").toDouble()/1073741824.0,0,'f',1) : "Unavailable at configured mount path");
     renderVerification();
     renderLog();
@@ -1411,8 +1419,11 @@ void Window::updateJobControls() {
         cancel->setVisible(active || held); cancel->setText(active ? (backup ? "Cancel backup…" : "Cancel check…") : "Cancel postponement / pause…"); cancel->setEnabled(available && state != "deactivating");
         QString text;
         if (paused) text="Paused · Keep the backup drive connected. Other jobs may wait for the repository lock.";
-        else if (entry.value("mode") == "idle_wait") text="Waiting for idle · You can run now or cancel from here or the tray.";
-        else if (held) text="Future runs temporarily paused.";
+        else if (entry.value("mode") == "idle_wait") {
+            const auto idle = m_snapshot.value("idle_policy").toObject();
+            const auto reason = idle.value("message").toString(entry.value("idle_reason").toString());
+            text = reason.isEmpty() ? "Waiting for idle" : "Waiting for idle · " + reason;
+        } else if (held) text="Future runs temporarily paused.";
         if (entry.value("until").toDouble() > 0) text += "\n" + QString(entry.value("mode") == "idle_wait" ? "Starts by: " : active ? "Resumes: " : "One-time run: ") + QDateTime::fromSecsSinceEpoch(qint64(entry.value("until").toDouble())).toLocalTime().toString("yyyy-MM-dd HH:mm");
         if (!controls.value("error").toString().isEmpty()) text="Run control status unavailable: " + controls.value("error").toString();
         auto *status=backup ? m_backupControlStatus : m_checkControlStatus;

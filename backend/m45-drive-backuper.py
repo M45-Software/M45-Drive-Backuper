@@ -128,7 +128,7 @@ def prepare_mounts():
 
 
 def retain_last_attempt(snapshot):
-    """Keep observed completed attempts across systemd's reboot-time reset."""
+    """Keep completed attempts across reboots and starts skipped by ExecCondition."""
     config, service = snapshot['config'], snapshot['service']
     identity = {key: config.get(key, '') for key in ('uuid', 'repository', 'source')}
     path = Path(os.environ.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'm45-drive-backuper/last-attempt.json'
@@ -137,8 +137,9 @@ def retain_last_attempt(snapshot):
     if service.get('ActiveState') in ('active', 'activating', 'deactivating'):
         return
     fields = ('service', 'borg_report', 'logs', 'activity', 'log_truncated')
+    condition_skipped = service.get('Result') == 'exec-condition'
     try:
-        if service.get('ExecMainExitTimestamp') and service.get('Result'):
+        if not condition_skipped and service.get('ExecMainExitTimestamp') and service.get('Result'):
             saved = dict(version=1, identity=identity,
                          attempt={key: snapshot[key] for key in fields})
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -151,11 +152,13 @@ def retain_last_attempt(snapshot):
             finally:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
-        elif not service.get('ExecMainStartTimestamp') and not service.get('InvocationID') and service.get('ActiveState') != 'failed':
+        elif condition_skipped or (not service.get('ExecMainStartTimestamp') and
+                                   not service.get('InvocationID') and service.get('ActiveState') != 'failed'):
             saved = json.loads(path.read_text())
             if saved.get('version') == 1 and saved.get('identity') == identity:
                 attempt = saved['attempt']
                 if (all(key in attempt for key in fields)
+                        and attempt['service'].get('Result') != 'exec-condition'
                         and attempt['service'].get('ExecMainExitTimestamp')
                         and attempt['service'].get('Result')):
                     snapshot.update(attempt)
@@ -527,4 +530,5 @@ if __name__ == '__main__':
         sys.exit(exit_code)
     except Exception as error:
         print(json.dumps({'error': str(error)}))
-        sys.exit(1)
+        # ExecCondition treats exits 1 through 254 as an intentional skip.
+        sys.exit(255 if sys.argv[1:2] == ['job-allowed'] else 1)

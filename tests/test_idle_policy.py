@@ -120,6 +120,39 @@ class IdlePolicyTests(unittest.TestCase):
         self.assertEqual(self.calls,[])
         self.assertFalse(policy.SETTINGS.exists())
 
+    def test_kde_x11_prefers_desktop_idle_and_falls_back_to_logind(self):
+        kde = ('Type=x11\nClass=user\nUser=1000\nDesktop=KDE\nRemote=no'
+               '\nIdleHint=no\nIdleSinceHintMonotonic=0')
+        other = 'Type=wayland\nClass=user\nUser=1000\nIdleHint=no'
+        for reply, expected in [('u 599999', False), ('u 600000', True),
+                                ('u 4294967296', False), ('invalid', False)]:
+            with self.subTest(reply=reply):
+                def run(*args, **kwargs):
+                    if args[0] == 'loginctl':
+                        return '4 1000 user' if args[1] == 'list-sessions' else kde
+                    self.assertEqual(args[0], '/usr/bin/busctl')
+                    self.assertIn('--address=unix:path=/run/user/1000/bus', args)
+                    return reply
+                with patch.object(policy.os, 'geteuid', return_value=1000):
+                    self.assertEqual(policy.desktop_idle(types.SimpleNamespace(run=run), 1000)[::2],
+                                     (expected, True))
+
+        def run_two_sessions(*args, **kwargs):
+            self.assertEqual(args[0], 'loginctl')
+            if args[1] == 'list-sessions':
+                return '4 1000 user\n5 1000 user'
+            return kde if args[2] == '4' else other
+        self.assertEqual(policy.desktop_idle(types.SimpleNamespace(run=run_two_sessions), 1000)[::2],
+                         (False, True))
+
+    def test_root_queries_kde_as_the_session_owner(self):
+        with patch.object(policy.os, 'geteuid', return_value=0), patch.object(
+                policy.pwd, 'getpwuid', return_value=types.SimpleNamespace(pw_gid=1010)):
+            adapter = types.SimpleNamespace(run=lambda *args, **kwargs: self.calls.append(args) or 'u 600000')
+            self.assertTrue(policy.kde_x11_idle(adapter, 1000, 1.5))
+        self.assertEqual(self.calls[0][:6], ('/usr/bin/setpriv', '--reuid=1000', '--regid=1010',
+                                            '--clear-groups', '--no-new-privs', '/usr/bin/busctl'))
+
     def test_real_probe_requires_all_sessions_and_valid_idle_hints(self):
         def probe(props):
             adapter=types.SimpleNamespace(run=lambda *a,**kw:'4 1000 user\n5 1001 other' if a[1]=='list-sessions' else props[a[2]])

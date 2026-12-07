@@ -342,6 +342,17 @@ private slots:
         window.render();
         QCOMPARE(window.m_status->text(), QString("Waiting for a backup result"));
         QVERIFY(window.m_lastNotification.isEmpty());
+        auto deferred = snapshot;
+        deferred["service"] = QJsonObject{{"ActiveState", "inactive"}, {"Result", "exec-condition"}};
+        deferred["job_control"] = QJsonObject{{"backup", QJsonObject{{"mode", "idle_wait"}, {"until", 1796605447}}}};
+        deferred["idle_policy"] = QJsonObject{{"message", "A user session is active."}};
+        window.m_snapshot = deferred;
+        window.render();
+        QCOMPARE(window.m_status->text(), QString("Waiting for the system to be idle"));
+        QCOMPARE(window.m_attempt->text(), QString("No completed attempt recorded"));
+        QVERIFY(window.m_backupControlStatus->text().contains("A user session is active."));
+        QVERIFY(window.m_backupControlStatus->text().contains("Starts by"));
+        QVERIFY(window.m_lastNotification.isEmpty());
         auto service = snapshot["service"].toObject();
         service["ExecMainExitTimestamp"] = "Mon 2026-11-09 17:00:00 MST";
         snapshot["service"] = service;

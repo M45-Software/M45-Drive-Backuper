@@ -44,6 +44,15 @@ class AttemptHistoryTests(unittest.TestCase):
                 self.assertEqual(boot[key], saved[key])
             self.assertTrue(boot['previous_attempt'])
 
+    def test_deferred_trigger_keeps_the_last_completed_attempt(self):
+        backend.retain_last_attempt(self.completed)
+        deferred = self.rebooted()
+        deferred['service'].update(Result='exec-condition', InvocationID='b'*32)
+        backend.retain_last_attempt(deferred)
+        self.assertEqual(deferred['service'], self.completed['service'])
+        self.assertEqual(deferred['borg_report'], self.completed['borg_report'])
+        self.assertTrue(deferred['previous_attempt'])
+
     def test_new_attempt_never_inherits_old_success(self):
         backend.retain_last_attempt(self.completed)
         for changes in (dict(ActiveState='active'), dict(ActiveState='activating'),
