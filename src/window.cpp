@@ -460,6 +460,10 @@ Window::Window(bool demo) : m_demo(demo), m_settings("M45 Drive Backuper", "M45 
     m_repository = new QLineEdit; m_repository->setObjectName("repositoryPath"); m_repository->setPlaceholderText("Choose an empty folder for your backups");
     auto *destinationBrowse = new QPushButton("Choose / create folder…"); destinationLayout->addWidget(m_repository,1); destinationLayout->addWidget(destinationBrowse);
     destinationForm->addRow("Backup folder",destinationRow);
+    m_encryptRepository = new PaletteCheckBox("Encrypt a new backup folder"); m_encryptRepository->setObjectName("encryptRepository");
+    m_encryptRepository->setToolTip("Off by default. For a new empty folder, generate a recovery passphrase and store a root-only copy for scheduled backups. Existing repositories cannot change encryption.");
+    destinationForm->addRow("",m_encryptRepository);
+    destinationForm->addRow("",label("Encryption protects a lost backup drive. Save the recovery passphrase shown after creating the repository; it is needed to restore on another computer."));
     connect(destinationBrowse,&QPushButton::clicked,this,[this] {
         QFileDialog::Options options = QFileDialog::ShowDirsOnly;
         if (m_demo) options |= QFileDialog::ReadOnly;
@@ -791,6 +795,7 @@ void Window::loadSettings() {
     m_autoMount->setChecked(c.value("auto_mount").toBool(false));
     m_includeSystem->setChecked(c.value("include_system").toBool(false));
     m_packageRecovery->setChecked(c.value("package_recovery").toBool(false));
+    m_encryptRepository->setChecked(c.value("encrypt_repository").toBool(false));
     m_mount->setText(c.value("mountpoint").toString());
     m_repository->setText(c.value("repository").toString(QDir(c.value("mountpoint").toString()).filePath("borg-home-example")));
     m_folderRepository = m_repository->text();
@@ -999,7 +1004,13 @@ void Window::action(const QString &name, const QString &payload) {
             showArchives(result.value("archives").toArray());
             m_archiveHint->setText(QString("%1 snapshots · Last refreshed %2. Checkpoints may be incomplete; catalog entries do not verify integrity.").arg(m_archives->rowCount()).arg(QDateTime::currentDateTime().toString("HH:mm:ss")));
             m_feedback->setText("Backup list refreshed.");
-        } else {if (name == "verification-configure") m_verificationLoaded = false; if (name == "idle-configure") m_idleLoaded = false; m_feedback->setText(result.value("message").toString()); if (name == "apply" || name == "upgrade-reporting" || ((name == "verification-configure" || name == "verification-start") && configuration() == m_savedPlan)) m_loaded = false;}
+        } else {if (name == "verification-configure") m_verificationLoaded = false; if (name == "idle-configure") m_idleLoaded = false; m_feedback->setText(result.value("message").toString()); if (name == "apply" || name == "upgrade-reporting" || ((name == "verification-configure" || name == "verification-start") && configuration() == m_savedPlan)) m_loaded = false;
+            if (name == "apply" && result.contains("recovery_passphrase")) {
+                QMessageBox recovery(QMessageBox::Information,"Save your backup recovery passphrase",
+                    "This passphrase is needed to restore your encrypted backups on another computer. Save it somewhere safe now. This window shows it only once. A root-only copy remains on this computer for scheduled backups.\n\n" + result.value("recovery_passphrase").toString(),QMessageBox::Ok,this);
+                recovery.setTextFormat(Qt::PlainText); recovery.setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard); recovery.exec();
+            }
+        }
         setBusy(false); poll(); process->deleteLater();
     });
     const bool manifestInput = name == "packages-preview" || name == "packages-install";
@@ -1012,7 +1023,7 @@ QJsonObject Window::configuration() const {
     return QJsonObject{{"mountpoint",m_destinationKind->currentData() == "drive" ? m_destinationDrive->currentData().toString() : m_mount->text()}, {"repository",m_repository->text()}, {"destination_kind",m_destinationKind->currentData().toString()}, {"hours",m_interval->currentData().toInt()}, {"revision",m_revision},
         {"hourly",m_hourly->value()},{"daily",m_daily->value()},{"weekly",m_weekly->value()},{"monthly",m_monthly->value()},{"excludes",m_excludes->text()},
         {"source",m_source->text()},{"source_kind",m_sourceKind->currentData().toString()}, {"compression",m_compression->currentData().toString()},
-        {"scan_mode",m_backupType->currentData().toString()}, {"reserve_gib",m_reserve->value()}, {"quota_gib",m_quotaMode->currentData().toInt() == 1 ? m_quota->value() : m_quotaMode->currentData().toInt()}, {"exclude_caches",m_skipCaches->isChecked()}, {"auto_mount",m_autoMount->isChecked()}, {"include_system",m_includeSystem->isChecked()}, {"package_recovery",m_packageRecovery->isChecked()}};
+        {"scan_mode",m_backupType->currentData().toString()}, {"reserve_gib",m_reserve->value()}, {"quota_gib",m_quotaMode->currentData().toInt() == 1 ? m_quota->value() : m_quotaMode->currentData().toInt()}, {"exclude_caches",m_skipCaches->isChecked()}, {"auto_mount",m_autoMount->isChecked()}, {"include_system",m_includeSystem->isChecked()}, {"package_recovery",m_packageRecovery->isChecked()}, {"encrypt_repository",m_encryptRepository->isChecked()}};
 }
 
 void Window::saveSettings() {
@@ -1025,7 +1036,8 @@ void Window::saveSettings() {
     else summary += "\nAutomatic package recovery will be disabled for future backups.";
     const auto exclusionDelta = exclusionChanges(m_savedPlan.value("excludes").toString(),m_excludes->text());
     if (!exclusionDelta.isEmpty()) summary += "\n\n" + exclusionDelta;
-    if (data.value("repository") != m_savedPlan.value("repository")) summary += "\n\nExisting Borg backups in this folder will be reused, including the saved cleanup policy. An empty folder will be initialized as an unencrypted repository. Previous backup folders are kept.";
+    if (data.value("repository") != m_savedPlan.value("repository")) summary += "\n\nExisting Borg backups in this folder will be reused only if their encryption matches this setting, including the saved cleanup policy. An empty folder will be initialized as " + QString(m_encryptRepository->isChecked() ? "an encrypted" : "an unencrypted") + " repository. Previous backup folders are kept.";
+    if (m_encryptRepository->isChecked()) summary += "\nA new encrypted repository generates a recovery passphrase. Save it when shown; a root-only copy on this computer allows scheduled backups.";
     bool retentionChanged = false;
     for (const auto &key : {"hourly","daily","weekly","monthly"}) retentionChanged |= data.value(key) != m_savedPlan.value(key);
     if (retentionChanged) summary += "\n\nRetention changed. Older backups beyond the new limits will be removed on a future run.";

@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'backend'))
 import file_recovery
+import encryption
 
 
 class RecoveryTests(unittest.TestCase):
@@ -83,6 +84,21 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 with file_recovery.saved_archive(config,'latest'): pass
             self.assertEqual(stdin.tell(),0)
+
+    def test_encrypted_repository_can_be_browsed_with_saved_credential(self):
+        encrypted=self.root/'encrypted'
+        env=dict(self.env,BORG_PASSPHRASE='test-secret')
+        subprocess.run(['borg','init','--encryption=repokey-blake2',str(encrypted)],env=env,check=True,capture_output=True)
+        subprocess.run(['borg','create',str(encrypted)+'::home-locked',str(self.source)],env=env,check=True,capture_output=True)
+        config=dict(self.config,repository=str(encrypted),encrypt_repository=True)
+        with patch.object(encryption,'KEYS',self.root/'keys'):
+            key=encryption.key_path(str(encrypted)); key.parent.mkdir(); key.write_text('test-secret\n'); key.chmod(0o600)
+            with patch.dict(os.environ,{},clear=True):
+                with file_recovery.saved_archive(config,'latest') as archive:
+                    self.assertEqual(archive.name,'home-locked')
+                self.assertNotIn('BORG_PASSCOMMAND',os.environ)
+            process=subprocess.run(['borg','list','--json',str(encrypted)],env=file_recovery.borg_env(self.adapter,config),check=True,capture_output=True)
+            self.assertIn(b'home-locked',process.stdout)
 
     def test_traversal_and_cross_folder_selection_are_rejected(self):
         for path in (b'../escape',b'/etc/passwd',b'a/../b',b'a//b',b'a\0b'):

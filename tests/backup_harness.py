@@ -185,7 +185,7 @@ class Lab:
                          source=str(self.source), source_kind='drive', destination_kind='folder',
                          hours=6, hourly=365, daily=7, weekly=4, monthly=6, revision='a'*64,
                          compression='zstd,3', scan_mode='incremental', reserve_gib=10, quota_gib=-1,
-                         exclude_caches=True, auto_mount=False, include_system=True, package_recovery=True,
+                         exclude_caches=True, auto_mount=False, include_system=True, package_recovery=True, encrypt_repository=False,
                          excludes=self.exclusions)
         self.template = FIXTURE.read_text()
         self.borg('init', '--encryption=none', self.repository)

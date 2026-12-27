@@ -36,7 +36,7 @@ exit "$backup_rc"
 class BackendTests(unittest.TestCase):
     def setUp(self):
         self.data = dict(mountpoint='/media/dist/Backup-SSD', hours=6, hourly=4, daily=7, weekly=4, monthly=6, revision='a'*64,
-                         source='/tmp', source_kind='folder', destination_kind='folder', compression='zstd,3', scan_mode='incremental', reserve_gib=10, quota_gib=-1, exclude_caches=True, auto_mount=False, repository='', include_system=False, package_recovery=False,
+                         source='/tmp', source_kind='folder', destination_kind='folder', compression='zstd,3', scan_mode='incremental', reserve_gib=10, quota_gib=-1, exclude_caches=True, auto_mount=False, repository='', include_system=False, package_recovery=False, encrypt_repository=False,
                          excludes='# Keep source trees\npp:home/dist/.cache\nsh:home/dist/**/node_modules\n')
 
     def test_validation(self):
@@ -44,7 +44,7 @@ class BackendTests(unittest.TestCase):
         for key, value in [('hours', True), ('hours', 5), ('hourly', -1), ('monthly', 366),
                            ('mountpoint', '/tmp/bad\nmount'), ('mountpoint', '/tmp/../home'),
                            ('excludes', 'a\0b'), ('compression','zstd,3;touch /tmp/no'), ('scan_mode','image'),
-                           ('source','relative'), ('source','/tmp\ncommand'), ('reserve_gib',0), ('quota_gib',True), ('exclude_caches',1), ('auto_mount',1)]:
+                           ('source','relative'), ('source','/tmp\ncommand'), ('reserve_gib',0), ('quota_gib',True), ('exclude_caches',1), ('auto_mount',1), ('encrypt_repository',1)]:
             data = dict(self.data, **{key: value})
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 backend.validate(data)
@@ -184,6 +184,76 @@ class BackendTests(unittest.TestCase):
                 self.assertIn('export BORG_REPO="$repository"',text)
                 self.assertIn('--exclude "pp:${BORG_REPO#/}"',text)
                 self.assertEqual(subprocess.run(['/bin/bash','-n'],input=text,text=True,capture_output=True).returncode,0)
+
+    def test_opt_in_encryption_creates_private_credential_and_reuses_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); source=root/'source'; source.mkdir(); destination=root/'encrypted backup'
+            data=dict(self.data,repository=str(destination),encrypt_repository=True)
+            def run(*args,**kwargs):
+                if args[0] == 'findmnt': return json.dumps({'filesystems':[{'target':str(root),'uuid':'abc-123'}]})
+                env=dict(kwargs.get('env',os.environ),BORG_CACHE_DIR=str(root/'cache'),BORG_SECURITY_DIR=str(root/'security'))
+                result=subprocess.run(args,capture_output=True,text=True,env=env,timeout=30)
+                if result.returncode: raise RuntimeError(result.stderr)
+                return result.stdout
+            with patch.object(backend.encryption,'KEYS',root/'keys'), patch.object(backend,'run',side_effect=run):
+                backend.configure_destination(data,{},source)
+                key=backend.encryption.key_path(str(destination))
+                secret=key.read_text().strip()
+                self.assertEqual(key.read_text(),secret+'\n')
+                self.assertEqual(key.stat().st_mode & 0o777,0o600)
+                self.assertEqual(key.parent.stat().st_mode & 0o777,0o700)
+                self.assertEqual(backend.encryption.create_key(str(destination),backend.atomic),secret)
+                env=backend.encryption.borg_env(dict(os.environ,BORG_CACHE_DIR=str(root/'cache'),BORG_SECURITY_DIR=str(root/'security')),str(destination),True)
+                self.assertNotIn('BORG_PASSPHRASE',env)
+                self.assertEqual(json.loads(run('borg','info','--json',str(destination),env=env))['encryption']['mode'],'repokey-blake2')
+                run('borg','create',str(destination)+'::home-test',str(source),env=env)
+                backend.configure_destination(data,{},source)
+                self.assertTrue(backend.encryption.pending_path(str(destination)).is_file())
+                text=backend.replacement(SCRIPT,data)
+                self.assertIn('# M45 encrypted repository: yes',text)
+                self.assertIn('export BORG_PASSCOMMAND=',text)
+                self.assertNotIn(secret,text)
+                self.assertIn('--exclude "pp:var/lib/m45-drive-backuper/keys"',text)
+                self.assertEqual(subprocess.run(['bash','-n'],input=text,text=True,capture_output=True).returncode,0)
+                script=root/'script'; exclude=root/'exclude'; interval=root/'interval'
+                script.write_text(text); exclude.write_text(''); interval.write_text('OnCalendar=hourly\n')
+                with patch.multiple(backend,SCRIPT=script,EXCLUDES=exclude,INTERVAL=interval):
+                    self.assertTrue(backend.read_config()['encrypt_repository'])
+                with self.assertRaisesRegex(ValueError,'needs encryption credentials'):
+                    backend.configure_destination(dict(data,encrypt_repository=False),{},source)
+                self.assertEqual(key.read_text(),secret+'\n')
+
+    def test_encryption_cannot_change_on_saved_repository(self):
+        data=dict(self.data,encrypt_repository=True)
+        with patch.object(backend,'read_config',return_value=dict(self.data,uuid='expected')):
+            with self.assertRaisesRegex(ValueError,'cannot be changed'):
+                backend.apply(data)
+
+    def test_successful_save_returns_generated_passphrase_only_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); source=root/'source'; source.mkdir()
+            script=root/'script'; script.write_text(SCRIPT)
+            exclude=root/'exclude'; exclude.write_text(self.data['excludes'])
+            interval=root/'interval'; interval.write_text('OnCalendar=hourly\n')
+            repo=root/'encrypted'
+            def run(*args,**kwargs):
+                if args[0] == 'findmnt': return json.dumps({'filesystems':[{'target':str(root),'uuid':'abc-123'}]})
+                if args[0] == 'systemctl': return ''
+                env=dict(kwargs.get('env',os.environ),BORG_CACHE_DIR=str(root/'cache'),BORG_SECURITY_DIR=str(root/'security'))
+                result=subprocess.run(args,capture_output=True,text=True,env=env,timeout=30)
+                if result.returncode: raise RuntimeError(result.stderr)
+                return result.stdout
+            with patch.multiple(backend,SCRIPT=script,EXCLUDES=exclude,INTERVAL=interval,BACKUPS=root/'backups',LOCK=root/'lock'), \
+                 patch.object(backend.encryption,'KEYS',root/'keys'), patch.object(backend,'run',side_effect=run), \
+                 patch.object(backend,'properties',return_value={'ActiveState':'inactive'}):
+                data=dict(self.data,revision=backend.read_config()['revision'],source=str(source),repository=str(repo),encrypt_repository=True)
+                result=backend.apply(data)
+                secret=result['recovery_passphrase']
+                self.assertEqual(backend.encryption.key_path(str(repo)).read_text().strip(),secret)
+                self.assertFalse(backend.encryption.pending_path(str(repo)).exists())
+                self.assertTrue(backend.read_config()['encrypt_repository'])
+                again={key:backend.read_config()[key] for key in backend.CONFIG_FIELDS}
+                self.assertNotIn('recovery_passphrase',backend.apply(again))
 
     def test_destination_does_not_overwrite_files_or_contain_the_source(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -16,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import encryption
 
 CACHE = Path('/var/cache/m45-drive-backuper-browser')
 ACTIVITY = Path('/var/lib/m45-drive-backuper/file-recovery-activity.json')
@@ -79,12 +80,10 @@ def activity(adapter,config,operation):
         value['active']=False; save()
 
 
-def borg_env(adapter):
+def borg_env(adapter, config):
     env = dict(adapter.ENV, BORG_CACHE_DIR=str(BORG_CACHE), BORG_SECURITY_DIR=str(BORG_SECURITY),
                BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK='yes')
-    if not any(key in env for key in ('BORG_PASSPHRASE','BORG_PASSCOMMAND','BORG_PASSPHRASE_FD')):
-        env['BORG_PASSPHRASE'] = ''  # Fail rather than consume the browser protocol as a passphrase.
-    return env
+    return encryption.borg_env(env, config['repository'], config.get('encrypt_repository', False))
 
 
 @contextlib.contextmanager
@@ -114,8 +113,12 @@ def saved_archive(config, archive_id):
     from borg.archive import Archive
     if not isinstance(archive_id, str) or (archive_id != 'latest' and not re.fullmatch('[a-f0-9]{64}', archive_id)):
         raise ValueError('Select a saved snapshot from the refreshed backup list.')
-    no_credential = not any(key in os.environ for key in ('BORG_PASSPHRASE','BORG_PASSCOMMAND','BORG_PASSPHRASE_FD'))
-    if no_credential: os.environ['BORG_PASSPHRASE'] = ''
+    previous = {key: os.environ.get(key) for key in ('BORG_PASSPHRASE','BORG_PASSCOMMAND','BORG_PASSPHRASE_FD')}
+    credential = encryption.borg_env(os.environ, config['repository'], config.get('encrypt_repository', False))
+    for key in previous:
+        os.environ.pop(key, None)
+        if key in credential:
+            os.environ[key] = credential[key]
     try:
         with Repository(config['repository'], exclusive=False, lock_wait=5) as repository:
             manifest, key = Manifest.load(repository, (Manifest.Operation.READ,))
@@ -132,7 +135,10 @@ def saved_archive(config, archive_id):
             archive = Archive(repository, key, manifest, matches[0].name)
             yield archive
     finally:
-        if no_credential: os.environ.pop('BORG_PASSPHRASE',None)
+        for key, value in previous.items():
+            os.environ.pop(key, None)
+            if value is not None:
+                os.environ[key] = value
 
 
 def catalogue(config, archive_id, archive, progress):
@@ -281,7 +287,7 @@ def recover(adapter, config, archive_id, db, data, owner, notify=send):
                 first=json.loads(worker.stdout.readline())
                 if first.get('event')!='destination': raise ValueError(first.get('error','Could not create a recovery folder.'))
                 notify('destination',path=first['path'])
-                exporter=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=worker.stdin,stderr=export_errors,env=borg_env(adapter))
+                exporter=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=worker.stdin,stderr=export_errors,env=borg_env(adapter, config))
                 worker.stdin.close(); worker.stdin=None
                 for line in worker.stdout:
                     event=json.loads(line)

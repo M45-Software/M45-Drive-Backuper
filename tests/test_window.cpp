@@ -592,6 +592,9 @@ private slots:
         QVERIFY(!window.findChild<QComboBox *>("compression")->isVisible());
         QVERIFY(!window.findChild<QComboBox *>("backupType")->isVisible());
         QVERIFY(window.findChild<QCheckBox *>("packageRecovery")->isVisible());
+        auto *encryption = window.findChild<QCheckBox *>("encryptRepository");
+        QVERIFY(encryption->isVisible());
+        QVERIFY(!encryption->isChecked());
         const auto folderDestination = window.findChild<QLineEdit *>("repositoryPath")->text();
         window.findChild<QComboBox *>("destinationKind")->setCurrentIndex(1);
         auto *dest = window.findChild<QComboBox *>("destinationDrive"); dest->setCurrentIndex(1);

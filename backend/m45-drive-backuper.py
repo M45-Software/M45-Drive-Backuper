@@ -20,6 +20,7 @@ import verification
 import file_recovery
 import job_control
 import idle_policy
+import encryption
 
 SCRIPT = Path('/usr/local/sbin/local-system-backup')
 EXCLUDES = Path('/etc/local-system-backup.exclude')
@@ -32,7 +33,7 @@ RECOVERY = Path('/var/lib/m45-drive-backuper/recovery/software-recovery.json')
 ENV = dict(os.environ, PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
 CONFIG_FIELDS = {'mountpoint', 'hours', 'hourly', 'daily', 'weekly', 'monthly', 'excludes', 'revision',
                  'source', 'source_kind', 'compression', 'scan_mode', 'reserve_gib', 'quota_gib',
-                 'exclude_caches', 'auto_mount', 'repository', 'destination_kind', 'include_system', 'package_recovery'}
+                 'exclude_caches', 'auto_mount', 'repository', 'destination_kind', 'include_system', 'package_recovery', 'encrypt_repository'}
 
 
 def run(*args, timeout=15, env=None, check=True):
@@ -83,6 +84,7 @@ def read_config():
                 auto_mount='# M45 auto mount: yes' in text,
                 include_system='# M45 include system settings: yes' in text,
                 package_recovery='# M45 software recovery: yes' in text,
+                encrypt_repository='# M45 encrypted repository: yes' in text,
                 warning_reporting='# M45 Borg reporting' in text,
                 compression=compression[1] if compression else 'zstd,3',
                 scan_mode='full_scan' if '--files-cache disabled' in text else 'incremental',
@@ -218,7 +220,7 @@ def validate(data):
             raise ValueError('Storage limits must be whole GiB values within range.')
     if type(data['exclude_caches']) is not bool or type(data['auto_mount']) is not bool:
         raise ValueError('Cache and automatic mount options must be checkbox values.')
-    if any(type(data[key]) is not bool for key in ('include_system', 'package_recovery')):
+    if any(type(data[key]) is not bool for key in ('include_system', 'package_recovery', 'encrypt_repository')):
         raise ValueError('System settings and software recovery must be checkbox values.')
     source = data['source']
     if not isinstance(source, str) or not source.startswith('/') or len(source) > 4096 or any(c in source for c in '\0\n\r') or '..' in Path(source).parts:
@@ -247,6 +249,8 @@ def validate(data):
 
 
 def replacement(text, data):
+    text = re.sub(r'^# M45 encrypted repository: yes\n', '', text, flags=re.M)
+    text = re.sub(r'^export BORG_PASSCOMMAND=.+\n', '', text, flags=re.M)
     text = re.sub(r'^destination_kind=.+\n', '', text, flags=re.M)
     text, count = re.subn(r'^mountpoint=.+$', lambda _: 'mountpoint=' + shlex.quote(data['mountpoint']), text, flags=re.M)
     if count != 1:
@@ -261,6 +265,16 @@ def replacement(text, data):
             raise ValueError('Unsupported repository declaration.')
         text = text.replace(' --exclude "pp:${BORG_REPO#/}"','')
         text = text.replace('borg create --stats --show-rc','borg create --stats --show-rc --exclude "pp:${BORG_REPO#/}"')
+    if data['encrypt_repository']:
+        if not data['repository']:
+            raise ValueError('Choose a backup folder before enabling encryption.')
+        credential = '# M45 encrypted repository: yes\nexport BORG_PASSCOMMAND=' + shlex.quote(encryption.passcommand(data['repository'])) + '\n'
+        text, count = re.subn(r'^(export BORG_REPO=.+)$', lambda m: m[0] + '\n' + credential.rstrip(), text, flags=re.M)
+        if count != 1:
+            raise ValueError('Unsupported Borg repository declaration.')
+    key_exclusion = '--exclude "pp:var/lib/m45-drive-backuper/keys"'
+    if key_exclusion not in text:
+        text = text.replace('borg create --stats --show-rc', 'borg create --stats --show-rc ' + key_exclusion)
     retention = ' '.join(f'--keep-{key} {data[key]}' for key in ('hourly', 'daily', 'weekly', 'monthly'))
     text, count = re.subn(r'--keep-hourly \d+ --keep-daily \d+ --keep-weekly \d+ --keep-monthly \d+', retention, text)
     if count != 1:
@@ -351,17 +365,31 @@ def configure_destination(data, old, source):
         raise ValueError('Choose a dedicated backup folder inside the drive, or select “This drive” in the app.')
     marker = path/'.m45-drive-backuper'
     machine = Path('/etc/machine-id').read_text().strip()
-    env = dict(ENV,BORG_CACHE_DIR='/var/cache/local-home-backup',BORG_SECURITY_DIR='/var/lib/local-home-backup/security',BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK='yes',BORG_RELOCATED_REPO_ACCESS_IS_OK='yes',BORG_PASSPHRASE='')
+    base_env = dict(ENV,BORG_CACHE_DIR='/var/cache/local-home-backup',BORG_SECURITY_DIR='/var/lib/local-home-backup/security',BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK='yes',BORG_RELOCATED_REPO_ACCESS_IS_OK='yes')
     if path.exists() and (not path.is_dir() or any(path.iterdir())):
         managed = marker.is_file() and marker.read_text().strip() == machine
         legacy = path.name == 'borg-home-' + machine
         borg_layout = (path/'config').is_file() and (path/'data').is_dir()
         if not managed and not legacy and not borg_layout:
             raise ValueError('This folder contains other files. Create an empty backup folder here instead.')
-        run('borg','info','--json','--lock-wait','1',str(path),env=env,timeout=90)
+        env = encryption.borg_env(base_env, str(path), data['encrypt_repository'])
+        try:
+            info = json.loads(run('borg','info','--json','--lock-wait','1',str(path),env=env,timeout=90))
+        except RuntimeError as error:
+            if not data['encrypt_repository']:
+                raise ValueError('This repository needs encryption credentials. Choose the matching encryption setting or a new empty folder.') from error
+            if data['encrypt_repository'] and not encryption.key_path(str(path)).is_file():
+                raise ValueError('No saved credential can unlock this repository. Restore its root-only credential or choose a new empty folder.') from error
+            raise
+        mode = info.get('encryption', {}).get('mode')
+        if mode not in ('none', 'repokey-blake2') or (mode != 'none') != data['encrypt_repository']:
+            raise ValueError('The selected encryption setting does not match this repository. Encryption cannot be changed in place; choose an empty backup folder.')
     else:
         path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-        run('borg','init','--encryption=none',str(path),env=env,timeout=90)
+        if data['encrypt_repository']:
+            encryption.create_key(str(path), atomic)
+        env = encryption.borg_env(base_env, str(path), data['encrypt_repository'])
+        run('borg','init','--encryption=' + ('repokey-blake2' if data['encrypt_repository'] else 'none'),str(path),env=env,timeout=90)
         atomic(marker,machine+'\n',0o600)
     data.update(repository=str(path),mountpoint=mountpoint,destination_uuid=uuid)
 
@@ -392,6 +420,8 @@ def apply(data):
             raise ValueError('Automatic mounting needs a source filesystem with a UUID. Connect it while saving this option.')
         data.update(source_uuid=filesystem['uuid'], source_mountpoint=filesystem['target'])
     changing_repository = bool(data['repository'] and data['repository'] != old.get('repository'))
+    if not changing_repository and data['encrypt_repository'] != old.get('encrypt_repository', False):
+        raise ValueError('Encryption cannot be changed on this repository. Choose an empty backup folder to change it.')
     if not changing_repository and data['mountpoint'] != old['mountpoint']:
         observed = run('findmnt', '-rn', '-M', data['mountpoint'], '-o', 'UUID', check=False)
         if observed != old['uuid']:
@@ -435,7 +465,11 @@ def apply(data):
                     p.unlink(missing_ok=True)
             run('systemctl', 'daemon-reload', check=False)
             raise
-    return dict(message='Backup settings saved. Recovery copies: ' + str(backup))
+    result = dict(message='Backup settings saved. Recovery copies: ' + str(backup))
+    if changing_repository and data['encrypt_repository'] and encryption.pending_path(data['repository']).is_file():
+        result['recovery_passphrase'] = encryption.key_path(data['repository']).read_text().strip()
+        encryption.pending_path(data['repository']).unlink()
+    return result
 
 
 def archives():
@@ -443,8 +477,8 @@ def archives():
     if run('findmnt', '-rn', '-M', config['mountpoint'], '-o', 'UUID', check=False) != config['uuid']:
         raise ValueError('The configured backup filesystem is not mounted.')
     repo = Path(config['repository'])
-    env = dict(ENV, BORG_CACHE_DIR='/var/cache/local-home-backup', BORG_SECURITY_DIR='/var/lib/local-home-backup/security',
-               BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK='yes')
+    env = encryption.borg_env(dict(ENV, BORG_CACHE_DIR='/var/cache/local-home-backup', BORG_SECURITY_DIR='/var/lib/local-home-backup/security',
+               BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK='yes'), str(repo), config['encrypt_repository'])
     return json.loads(run('borg', 'list', '--json', '--lock-wait', '1', '--glob-archives', 'home-*', str(repo), timeout=90, env=env))
 
 

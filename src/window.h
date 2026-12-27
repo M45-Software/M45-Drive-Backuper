@@ -94,7 +94,7 @@ private:
     QLineEdit *m_mount, *m_source, *m_repository;
     QComboBox *m_interval, *m_sourceKind, *m_sourceDrive, *m_destinationDrive, *m_destinationKind, *m_backupType, *m_compression, *m_quotaMode;
     QSpinBox *m_hourly, *m_daily, *m_weekly, *m_monthly, *m_reserve, *m_quota;
-    QCheckBox *m_startup, *m_notifications, *m_skipCaches, *m_autoMount, *m_includeSystem, *m_packageRecovery;
+    QCheckBox *m_startup, *m_notifications, *m_skipCaches, *m_autoMount, *m_includeSystem, *m_packageRecovery, *m_encryptRepository;
     QCheckBox *m_recoveryToggle;
     QLabel *m_recoveryStatus;
     QPushButton *m_exportRecovery, *m_restorePackages;

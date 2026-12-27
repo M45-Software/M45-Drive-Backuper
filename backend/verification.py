@@ -12,6 +12,7 @@ import time
 import tempfile
 import secrets
 import job_control
+import encryption
 
 SETTINGS = Path('/etc/m45-drive-backuper-verification.json')
 STATE = Path('/var/lib/m45-drive-backuper/verification.json')
@@ -251,9 +252,10 @@ def run_check(adapter):
             observed = adapter.run('findmnt', '-rn', '-M', config['mountpoint'], '-o', 'UUID', check=False)
             if observed != config['uuid']:
                 raise ValueError('The expected backup filesystem is not mounted.')
-            env = dict(adapter.ENV, BORG_CACHE_DIR='/var/cache/local-home-backup',
+            env = encryption.borg_env(dict(adapter.ENV, BORG_CACHE_DIR='/var/cache/local-home-backup',
                        BORG_SECURITY_DIR='/var/lib/local-home-backup/security',
-                       BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK='yes')
+                       BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK='yes'),
+                       config['repository'], config.get('encrypt_repository', False))
             command, target = check_command(adapter, config, selection, env)
             attempt.update(target)
             attempt['message'] = ('Checking the whole repository.' if selection['scope'] == 'all' else 'Reading and validating snapshot ' + target['archive'])
